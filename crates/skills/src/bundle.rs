@@ -831,6 +831,23 @@ fn provider_commands_dir(sys: &Sys, root: &str, provider_entry: &str, scope: Opt
     }
 }
 
+fn copy_command_files(src_dir: &str, dest_dir: &str, entries: &[String]) -> usize {
+    let _ = std::fs::create_dir_all(dest_dir);
+    let mut written = 0;
+    for entry in entries {
+        let src = jsp::join(&[src_dir, entry]);
+        if !util::is_file(&src) {
+            continue;
+        }
+        let dest = jsp::join(&[dest_dir, entry]);
+        util::rm_rf(&dest);
+        if std::fs::copy(&src, &dest).is_ok() {
+            written += 1;
+        }
+    }
+    written
+}
+
 /// JS: skills.mjs#copyProviderCommands(bundleDir, root, targets, {scope}).
 ///
 /// OpenCode discovers custom commands from `{command,commands}/**.md` under
@@ -857,20 +874,18 @@ pub fn copy_provider_commands(sys: &Sys, bundle_dir: &str, root: &str, targets: 
         if !util::exists(&src_dir) {
             continue;
         }
-        let local_commands_dir = provider_commands_dir(sys, root, provider_entry, scope);
-        let _ = std::fs::create_dir_all(&local_commands_dir);
         let entries = util::read_dir_names(&src_dir).unwrap_or_default();
-        for entry in &entries {
-            let src = jsp::join(&[&src_dir, entry]);
-            if !util::is_file(&src) {
-                continue;
+        if scope.is_none() && provider_entry == ".opencode" && sys.is_home_dir(root) {
+            // An update at home can match either layout or both. Write beside
+            // each skills directory checked by is_up_to_date, without migrating.
+            for (_, skills_dir) in sys.deduplicate_providers(root, &[provider_entry], scope) {
+                let commands_dir = jsp::join(&[&jsp::dirname(&skills_dir), "commands"]);
+                written += copy_command_files(&src_dir, &commands_dir, &entries);
             }
-            let dest = jsp::join(&[&local_commands_dir, entry]);
-            util::rm_rf(&dest);
-            if std::fs::copy(&src, &dest).is_ok() {
-                written += 1;
-            }
+            continue;
         }
+        let local_commands_dir = provider_commands_dir(sys, root, provider_entry, scope);
+        written += copy_command_files(&src_dir, &local_commands_dir, &entries);
         if scope == Some(Scope::User) && provider_entry == ".opencode" {
             let legacy_dir = jsp::join(&[root, ".opencode", "commands"]);
             let migratable = util::exists(&legacy_dir)

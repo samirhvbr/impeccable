@@ -1617,6 +1617,39 @@ mod offline_install_tests {
     }
 
     #[test]
+    fn implicit_update_at_home_refreshes_commands_beside_each_opencode_install() {
+        for (user, project) in [(true, false), (false, true), (true, true)] {
+            let mut fx = fixture("opencode-home-update");
+            fx.project = fx.env["HOME"].clone();
+            let bundle = format!("{}/bundle", fx.root);
+            fx.env.insert("IMPECCABLE_BUNDLE_PATH".into(), bundle.clone());
+            let global = format!("{}/.config/opencode", fx.project);
+            let local = format!("{}/.opencode", fx.project);
+            let skill = "---\nname: impeccable\nversion: 1.0.0\n---\n";
+            for (dir, present) in [(&global, user), (&local, project)] {
+                if present {
+                    std::fs::create_dir_all(format!("{dir}/skills/impeccable")).unwrap();
+                    std::fs::write(format!("{dir}/skills/impeccable/SKILL.md"), skill).unwrap();
+                }
+            }
+            std::fs::create_dir_all(format!("{bundle}/.opencode/skills/impeccable")).unwrap();
+            std::fs::write(format!("{bundle}/.opencode/skills/impeccable/SKILL.md"), skill).unwrap();
+            std::fs::create_dir_all(format!("{bundle}/.opencode/commands")).unwrap();
+            std::fs::write(format!("{bundle}/.opencode/commands/impeccable.md"), "new bridge\n").unwrap();
+
+            let (code, out, err) = run_args(&fx, &["update", "-y", "--providers=opencode", "--no-hooks"], &[]);
+            assert_eq!(code, 0, "{out}\n{err}");
+            for (dir, present) in [(&global, user), (&local, project)] {
+                let bridge = std::fs::read_to_string(format!("{dir}/commands/impeccable.md")).ok();
+                assert_eq!(bridge.as_deref(), present.then_some("new bridge\n"), "{dir}");
+            }
+            let (code, out, err) = run_args(&fx, &["check"], &[]);
+            assert_eq!(code, 0, "{out}\n{err}");
+            assert!(out.contains("Skills are up to date"), "{out}");
+        }
+    }
+
+    #[test]
     fn non_tty_update_without_yes_fails_fast_and_names_yes() {
         let fx = fixture("non-tty-update");
         let Some(skill_md) = install_existing(&fx) else { return };
