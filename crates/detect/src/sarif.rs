@@ -20,7 +20,7 @@ use impeccable_core::findings::Finding;
 use impeccable_core::registry::Antipattern;
 use serde_json::{json, Value};
 
-use crate::github_annotations::{annotation_file, workflow_command};
+use crate::github_annotations::{workflow_command, ReportPaths};
 
 pub const SARIF_JSON_CONFLICT: &str = "Error: --sarif cannot be used with --json\n";
 pub const SARIF_GITHUB_CONFLICT: &str = "Error: --sarif cannot be used with --github\n";
@@ -67,9 +67,10 @@ pub fn format_sarif(
         index_of.insert(finding.antipattern.clone(), rules.len());
         rules.push(fallback_descriptor(finding));
     }
+    let paths = ReportPaths::new(cwd, workspace);
     let results: Vec<Value> = findings
         .iter()
-        .map(|finding| result_object(finding, cwd, workspace, &index_of))
+        .map(|finding| result_object(finding, &paths, &index_of))
         .collect();
     let mut invocation = json!({ "executionSuccessful": execution_successful });
     if !execution_successful {
@@ -131,8 +132,7 @@ fn fallback_descriptor(finding: &Finding) -> Value {
 
 fn result_object(
     finding: &Finding,
-    cwd: &str,
-    workspace: Option<&str>,
+    paths: &ReportPaths<'_>,
     index_of: &HashMap<String, usize>,
 ) -> Value {
     let mut result = json!({
@@ -141,7 +141,7 @@ fn result_object(
         "level": level(finding),
         "message": { "text": message_text(finding) },
     });
-    if let Some(location) = physical_location(finding, cwd, workspace) {
+    if let Some(location) = physical_location(finding, paths) {
         result
             .as_object_mut()
             .expect("result object")
@@ -180,8 +180,8 @@ fn message_text(finding: &Finding) -> String {
     }
 }
 
-fn physical_location(finding: &Finding, cwd: &str, workspace: Option<&str>) -> Option<Value> {
-    let raw = annotation_file(&finding.file, cwd, workspace);
+fn physical_location(finding: &Finding, paths: &ReportPaths<'_>) -> Option<Value> {
+    let raw = paths.file(&finding.file);
     if raw.is_empty() {
         return None;
     }

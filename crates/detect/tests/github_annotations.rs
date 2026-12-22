@@ -217,6 +217,37 @@ fn github_workspace_relativizes_nested_cwd() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn ci_reports_keep_the_repo_path_under_a_symlinked_workspace() {
+    let dir = std::env::temp_dir().join(format!("impeccable-ci-alias-{}", std::process::id()));
+    let repo = dir.join("repo");
+    let alias = dir.join("workspace");
+    stage_card(&repo.join("packages/web"));
+    std::os::unix::fs::symlink(&repo, &alias).unwrap();
+    let physical = repo.canonicalize().unwrap();
+    let nested = physical.join("packages/web");
+    let html = CannedHtml(vec![finding("side-tab", "", "snip", 1.0)]);
+
+    for (flag, key) in [
+        ("--github", "GITHUB_WORKSPACE"),
+        ("--sarif", "GITHUB_WORKSPACE"),
+        ("--gitlab", "CI_PROJECT_DIR"),
+    ] {
+        let report = |workspace: &Path| {
+            let env = HashMap::from([(key.into(), workspace.to_string_lossy().into_owned())]);
+            let (code, out, err) = run_with(&nested, &["--no-config", flag, "card.html"], &html, env);
+            assert_eq!(code, 2, "{err}");
+            out
+        };
+        let expected = report(&physical);
+        assert!(expected.contains("packages/web/card.html"), "{flag}: {expected}");
+        // The GitLab fingerprint depends on the path, so compare the entire report.
+        assert_eq!(report(&alias), expected, "{flag}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn github_skips_the_regex_only_note() {
     let dir = std::env::temp_dir().join(format!("impeccable-gh-regex-{}", std::process::id()));

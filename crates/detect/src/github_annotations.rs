@@ -4,6 +4,7 @@
 //! https://docs.github.com/en/actions/using-workflows/workflow-commands-for-github-actions
 //! : `%`, `\r`, `\n` in every value; `:` and `,` also in parameter values.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 use impeccable_core::findings::Finding;
@@ -61,24 +62,60 @@ fn strip_root(path: &Path, root: &Path) -> Option<String> {
 /// Shared by `--github` and `--sarif` (`GITHUB_WORKSPACE`) and `--gitlab`
 /// (`CI_PROJECT_DIR`).
 pub fn annotation_file(file: &str, cwd: &str, workspace: Option<&str>) -> String {
-    if file.is_empty() || file.contains("://") {
-        return file.replace('\\', "/");
-    }
-    let file_path = Path::new(file);
-    let abs: PathBuf = if file_path.is_absolute() {
-        file_path.to_path_buf()
-    } else {
-        Path::new(cwd).join(file_path)
-    };
-    if let Some(ws) = workspace.filter(|s| !s.is_empty()) {
-        if let Some(rel) = strip_root(&abs, Path::new(ws)) {
-            return rel;
+    ReportPaths::new(cwd, workspace).file(file)
+}
+
+/// One workspace lookup shared by every finding in a report.
+pub(crate) struct ReportPaths<'a> {
+    cwd: &'a Path,
+    workspace: Option<&'a Path>,
+    physical: OnceCell<Option<PathBuf>>,
+}
+
+impl<'a> ReportPaths<'a> {
+    pub(crate) fn new(cwd: &'a str, workspace: Option<&'a str>) -> Self {
+        Self {
+            cwd: Path::new(cwd),
+            workspace: workspace.filter(|s| !s.is_empty()).map(Path::new),
+            physical: OnceCell::new(),
         }
     }
-    if let Some(rel) = strip_root(&abs, Path::new(cwd)) {
-        return rel;
+
+    pub(crate) fn file(&self, file: &str) -> String {
+        if file.is_empty() || file.contains("://") {
+            return file.replace('\\', "/");
+        }
+        let abs = self.cwd.join(file);
+        if let Some(ws) = self.workspace {
+            if let Some(rel) = strip_root(&abs, ws) {
+                return rel;
+            }
+            // CI may name the workspace through a symlink while cwd is physical.
+            // Resolve only the root, at most once per report, so a symlinked
+            // source file keeps its own repository path.
+            let physical = self.physical.get_or_init(|| physical_root(ws));
+            if let Some(rel) = physical.as_deref().and_then(|root| strip_root(&abs, root)) {
+                return rel;
+            }
+        }
+        strip_root(&abs, self.cwd).unwrap_or_else(|| file.replace('\\', "/"))
     }
-    file.replace('\\', "/")
+}
+
+fn physical_root(workspace: &Path) -> Option<PathBuf> {
+    if !workspace.is_absolute() {
+        return None;
+    }
+    let root = workspace.canonicalize().ok()?;
+    // Windows canonicalize returns a verbatim path, unlike a normal cwd.
+    #[cfg(windows)]
+    if let Some(path) = root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        return Some(match path.strip_prefix(r"UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(path),
+        });
+    }
+    Some(root)
 }
 
 fn annotation_line(line: f64) -> Option<String> {
@@ -103,9 +140,13 @@ fn annotation_message(finding: &Finding) -> String {
 }
 
 pub fn format_annotation(finding: &Finding, cwd: &str, workspace: Option<&str>) -> String {
+    format_with_paths(finding, &ReportPaths::new(cwd, workspace))
+}
+
+fn format_with_paths(finding: &Finding, paths: &ReportPaths<'_>) -> String {
     let command = workflow_command(finding);
     let mut props: Vec<String> = Vec::new();
-    let file = annotation_file(&finding.file, cwd, workspace);
+    let file = paths.file(&finding.file);
     if !file.is_empty() {
         props.push(format!("file={}", escape_property(&file)));
     }
@@ -130,9 +171,10 @@ pub fn format_github_annotations(
     cwd: &str,
     workspace: Option<&str>,
 ) -> String {
+    let paths = ReportPaths::new(cwd, workspace);
     let mut out = String::new();
     for finding in findings {
-        out.push_str(&format_annotation(finding, cwd, workspace));
+        out.push_str(&format_with_paths(finding, &paths));
         out.push('\n');
     }
     out
@@ -209,6 +251,14 @@ mod tests {
         let f = finding("side-tab", "src/card.html", "snip", 1.0);
         let line = format_annotation(&f, "/ws/packages/web", Some("/ws"));
         assert!(line.contains("file=packages/web/src/card.html"));
+    }
+
+    #[test]
+    fn an_unavailable_workspace_keeps_the_cwd_fallback() {
+        let paths = ReportPaths::new("/repo/web", Some("/unknown-workspace"));
+        assert_eq!(paths.file("/repo/web/card.html"), "card.html");
+        assert_eq!(paths.file("/outside/theme.css"), "/outside/theme.css");
+        assert_eq!(paths.file("/unknown-workspace/pkg/card.html"), "pkg/card.html");
     }
 
     #[test]

@@ -20,7 +20,7 @@ use impeccable_core::findings::Finding;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::github_annotations::{annotation_file, is_advisory};
+use crate::github_annotations::{is_advisory, ReportPaths};
 
 pub const GITLAB_JSON_CONFLICT: &str = "Error: --gitlab cannot be used with --json\n";
 pub const GITLAB_GITHUB_CONFLICT: &str = "Error: --gitlab cannot be used with --github\n";
@@ -30,12 +30,13 @@ pub const GITLAB_LIST_RULES_CONFLICT: &str =
 
 /// One Code Quality report. Pretty-printed, no trailing newline (the caller adds it).
 pub fn format_gitlab(findings: &[Finding], cwd: &str, project_dir: Option<&str>) -> String {
+    let paths = ReportPaths::new(cwd, project_dir);
     // Copies of one rule, path and snippet, counted in scan order.
     let mut copies: HashMap<(String, String, String), u64> = HashMap::new();
     let issues: Vec<Value> = findings
         .iter()
         .map(|finding| {
-            let path = reported_path(finding, cwd, project_dir);
+            let path = reported_path(finding, &paths);
             let check_name = check_name(finding);
             let copy = copies
                 .entry((check_name.clone(), path.clone(), collapse(&finding.snippet)))
@@ -112,8 +113,8 @@ fn catalog_severity_label(severity: Option<&str>) -> &'static str {
 /// path `--github` writes, with the project dir in place of `GITHUB_WORKSPACE`.
 /// A URL (and a `--cdp` page URL) is kept. GitLab requires a non-empty path;
 /// a finding with no file is reported at `.`.
-fn reported_path(finding: &Finding, cwd: &str, project_dir: Option<&str>) -> String {
-    let path = annotation_file(&finding.file, cwd, project_dir);
+fn reported_path(finding: &Finding, paths: &ReportPaths<'_>) -> String {
+    let path = paths.file(&finding.file);
     if path.is_empty() {
         ".".to_string()
     } else {
