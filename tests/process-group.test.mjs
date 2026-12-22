@@ -13,6 +13,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   createGroupShutdown,
   killGroupSync,
@@ -28,14 +29,29 @@ function spawnObedient() {
 }
 
 /** A child that traps SIGTERM and keeps running, so only SIGKILL ends it. */
-function spawnStubborn() {
-  return spawnDetached("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);");
+async function spawnStubborn() {
+  // On a busy runner, Node can take longer to start than the old 250 ms sleep.
+  const running = spawnDetached(`
+    process.on('SIGTERM', () => {});
+    setInterval(() => {}, 1000);
+    process.send('ready');
+  `, ['ignore', 'ignore', 'ignore', 'ipc']);
+  try {
+    await Promise.race([
+      once(running.child, 'message', { signal: AbortSignal.timeout(10_000) }),
+      running.exited.then(() => { throw new Error('Child exited before installing its SIGTERM handler'); }),
+    ]);
+    return running;
+  } catch (error) {
+    killGroupSync(running);
+    throw error;
+  }
 }
 
-function spawnDetached(source) {
+function spawnDetached(source, stdio = 'ignore') {
   const child = spawn(process.execPath, ['-e', source], {
     detached: true,
-    stdio: 'ignore',
+    stdio,
   });
   return trackChildExit(child);
 }
@@ -68,11 +84,8 @@ describe('stopGroup', () => {
   it('escalates to SIGKILL when the child ignores SIGTERM', {
     skip: POSIX ? false : 'process groups and SIGTERM are POSIX-only',
   }, async () => {
-    const running = spawnStubborn();
+    const running = await spawnStubborn();
     const { pid } = running.child;
-    // Give the trap a moment to be installed, so the SIGTERM lands on a child
-    // that really is ignoring it.
-    await new Promise((r) => setTimeout(r, 250));
 
     const startedAt = Date.now();
     const outcome = await stopGroup(running, { graceMs: 400, killGraceMs: 2_000 });
@@ -95,9 +108,8 @@ describe('killGroupSync', () => {
   it('ends a stubborn child without awaiting anything', {
     skip: POSIX ? false : 'process groups and SIGTERM are POSIX-only',
   }, async () => {
-    const running = spawnStubborn();
+    const running = await spawnStubborn();
     const { pid } = running.child;
-    await new Promise((r) => setTimeout(r, 250));
 
     assert.equal(killGroupSync(running), true);
     // It cannot wait, so the death is observed here rather than there.
@@ -126,9 +138,8 @@ describe('createGroupShutdown', () => {
     // exit walked away from an escalation that was still in flight. Because
     // the suite is spawned detached, it then outlived the runner, which is the
     // exact leak this whole change exists to close.
-    const running = spawnStubborn();
+    const running = await spawnStubborn();
     const { pid } = running.child;
-    await new Promise((r) => setTimeout(r, 250));
 
     const { codes, exit } = spy();
     const shutdown = createGroupShutdown({ exit, graceMs: 30_000 });
@@ -163,9 +174,8 @@ describe('createGroupShutdown', () => {
   });
 
   it('onExit still reaches a group a shutdown is in the middle of stopping', posixOnly, async () => {
-    const running = spawnStubborn();
+    const running = await spawnStubborn();
     const { pid } = running.child;
-    await new Promise((r) => setTimeout(r, 250));
 
     const { exit } = spy();
     const shutdown = createGroupShutdown({ exit, graceMs: 30_000 });
